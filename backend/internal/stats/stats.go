@@ -129,14 +129,23 @@ func statusCounts(ctx context.Context, tx pgx.Tx, st *Stats) (err error) {
 // handovers, finished) that day, in UTC.
 func activity(ctx context.Context, tx pgx.Tx, st *Stats) (err error) {
 	st.Activity, err = collect(ctx, tx, `
-		WITH days AS (SELECT generate_series(current_date - ($1::int - 1), current_date, interval '1 day')::date AS d)
-		SELECT to_char(d, 'YYYY-MM-DD'),
-		  (SELECT count(*) FROM passports p WHERE NOT p.is_deleted AND p.facility_id IS NOT NULL AND p.created_at::date = d),
-		  (SELECT count(*) FROM handovers h WHERE NOT h.is_deleted AND h.status = $2 AND h.updated_at::date = d),
-		  (SELECT count(*) FROM transforms t WHERE NOT t.is_deleted AND t.created_at::date = d),
-		  (SELECT count(*) FROM flags f WHERE NOT f.is_deleted AND f.created_at::date = d),
-		  (SELECT count(*) FROM organisations o WHERE NOT o.is_deleted AND o.created_at::date = d)
-		FROM days ORDER BY d`, []any{Days, passport.HandoverCompleted}, pgx.RowToStructByPos[Day])
+		WITH days AS (SELECT generate_series(current_date - ($1::int - 1), current_date, interval '1 day')::date AS d),
+		  -- One range scan per table, grouped by day, instead of a scan per table per day.
+		  p AS (SELECT created_at::date AS d, count(*) AS n FROM passports
+		        WHERE created_at >= current_date - ($1::int - 1) AND NOT is_deleted AND facility_id IS NOT NULL GROUP BY 1),
+		  h AS (SELECT updated_at::date AS d, count(*) AS n FROM handovers
+		        WHERE updated_at >= current_date - ($1::int - 1) AND NOT is_deleted AND status = $2 GROUP BY 1),
+		  t AS (SELECT created_at::date AS d, count(*) AS n FROM transforms
+		        WHERE created_at >= current_date - ($1::int - 1) AND NOT is_deleted GROUP BY 1),
+		  f AS (SELECT created_at::date AS d, count(*) AS n FROM flags
+		        WHERE created_at >= current_date - ($1::int - 1) AND NOT is_deleted GROUP BY 1),
+		  o AS (SELECT created_at::date AS d, count(*) AS n FROM organisations
+		        WHERE created_at >= current_date - ($1::int - 1) AND NOT is_deleted GROUP BY 1)
+		SELECT to_char(d, 'YYYY-MM-DD'), COALESCE(p.n, 0), COALESCE(h.n, 0), COALESCE(t.n, 0),
+		       COALESCE(f.n, 0), COALESCE(o.n, 0)
+		FROM days LEFT JOIN p USING (d) LEFT JOIN h USING (d) LEFT JOIN t USING (d)
+		          LEFT JOIN f USING (d) LEFT JOIN o USING (d)
+		ORDER BY d`, []any{Days, passport.HandoverCompleted}, pgx.RowToStructByPos[Day])
 	return err
 }
 
@@ -162,7 +171,7 @@ func outbox(ctx context.Context, tx pgx.Tx, st *Stats) error {
 	return tx.QueryRow(ctx, `
 		SELECT count(*) FILTER (WHERE status = $1), count(*) FILTER (WHERE status = $2),
 		       extract(epoch FROM now() - min(created_at) FILTER (WHERE status = $1))::float8
-		FROM chain_outbox WHERE NOT is_deleted`, chain.StatusPending, chain.StatusFailed,
+		FROM chain_outbox WHERE status IN ($1, $2) AND NOT is_deleted`, chain.StatusPending, chain.StatusFailed,
 	).Scan(&st.Outbox.Pending, &st.Outbox.Failed, &st.Outbox.OldestPendingSec)
 }
 

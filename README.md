@@ -132,6 +132,7 @@ Dev mode differs from prod: no rate limits or lockouts, `?pslug=<slug>` picks th
 
 - Restarting `make chain` wipes the chain: run `make deploy` again, paste the new addresses, and clear `chain_outbox`. Or start from an empty database: `make down`, `docker volume rm chaintrack-dev_db-data`, `make infra`.
 - `make storage-reset` deletes every dev upload.
+- Postgres 19 cannot read a volume made by an older major version (16 and earlier also kept data in a different folder). After the upgrade, start from an empty database as above.
 
 ## Make targets
 

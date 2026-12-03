@@ -11,6 +11,7 @@ import (
 
 	"github.com/kayigmb/chaintrack/backend/internal/auth"
 	"github.com/kayigmb/chaintrack/backend/internal/chain"
+	"github.com/kayigmb/chaintrack/backend/internal/dbx"
 	"github.com/kayigmb/chaintrack/backend/internal/listq"
 	"github.com/kayigmb/chaintrack/backend/internal/notify"
 	"github.com/kayigmb/chaintrack/backend/internal/upload"
@@ -86,15 +87,11 @@ func scan(row pgx.CollectableRow) (Attestation, error) {
 	return a, err
 }
 
-func one(rows pgx.Rows, err error) (Attestation, error) {
-	if err != nil {
-		return Attestation{}, err
-	}
-	a, err := pgx.CollectExactlyOneRow(rows, scan)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Attestation{}, ErrNotFound
-	}
-	return a, err
+func one(rows pgx.Rows, err error) (Attestation, error) { return oneWas()(rows, err) }
+
+// oneWas collects one certificate from an UPDATE ... RETURNING old.x, columns (Postgres 18).
+func oneWas(old ...any) func(pgx.Rows, error) (Attestation, error) {
+	return dbx.One(ErrNotFound, scan, old...)
 }
 
 type Store struct {
@@ -236,27 +233,18 @@ func (s Store) Revoke(ctx context.Context, id, gate, userID, reason string) (Att
 	}
 	defer tx.Rollback(ctx)
 
-	var status string
-	err = tx.QueryRow(ctx,
-		`SELECT a.status FROM attestations a
-		 WHERE a.id = $1::uuid AND NOT a.is_deleted AND `+auth.GateSQL("a.issuer_org_id", 2)+` FOR UPDATE`,
-		id, gate).Scan(&status)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Attestation{}, ErrNotFound
-	}
-	if err != nil {
-		return Attestation{}, err
-	}
-	if status == StatusRevoked {
-		return Attestation{}, ErrAlreadyRevoked
-	}
-
-	a, err := one(tx.Query(ctx,
+	// One statement (RETURNING old, Postgres 18); one already revoked rolls back.
+	var was string
+	a, err := oneWas(&was)(tx.Query(ctx,
 		`UPDATE attestations AS a SET status = $3, revoke_reason = $4, revoked_by = $5::uuid, revoked_at = now()
-		 WHERE a.id = $6::uuid RETURNING `+columns(1, 2),
-		StatusValid, StatusExpired, StatusRevoked, reason, userID, id))
+		 WHERE a.id = $6::uuid AND NOT a.is_deleted AND `+auth.GateSQL("a.issuer_org_id", 7)+`
+		 RETURNING old.status, `+columns(1, 2),
+		StatusValid, StatusExpired, StatusRevoked, reason, userID, id, gate))
 	if err != nil {
 		return Attestation{}, err
+	}
+	if was == StatusRevoked {
+		return Attestation{}, ErrAlreadyRevoked
 	}
 	if err := chain.Enqueue(ctx, tx, chain.KindAttestationRevoke, id, chain.AttestationRevoke{AttestationID: id}); err != nil {
 		return Attestation{}, err

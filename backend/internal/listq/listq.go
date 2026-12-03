@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/kayigmb/chaintrack/backend/internal/dbx"
 	"github.com/kayigmb/chaintrack/backend/internal/httpx"
 )
 
@@ -210,23 +211,28 @@ type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// Fetch runs the list and count statements and returns one page.
+// Fetch returns one page. The total rides on every row as count(*) OVER ()
+// (one statement, one pass over the matches); only a page past the end, which
+// has no rows to carry it, runs the count statement.
 func Fetch[T any](ctx context.Context, db Querier, q Query, cfg Config, sel, from string,
 	where []string, args []any, scan pgx.RowToFunc[T]) (Page[T], error) {
 
 	list, count, listArgs, countArgs := q.SQL(cfg, sel, from, where, args)
 	page := Page[T]{Page: q.Page, Size: q.Size}
 
-	if err := db.QueryRow(ctx, count, countArgs...).Scan(&page.Total); err != nil {
-		return page, err
-	}
-	rows, err := db.Query(ctx, list, listArgs...)
+	rows, err := db.Query(ctx, "SELECT count(*) OVER (), "+strings.TrimPrefix(list, "SELECT "), listArgs...)
 	if err != nil {
 		return page, err
 	}
-	page.Data, err = pgx.CollectRows(rows, scan)
-	if page.Data == nil {
+	page.Data, err = pgx.CollectRows(rows, dbx.Was(scan, &page.Total))
+	if err != nil {
+		return page, err
+	}
+	if len(page.Data) == 0 {
 		page.Data = []T{} // JSON [] rather than null
+		if q.Page > 1 {
+			err = db.QueryRow(ctx, count, countArgs...).Scan(&page.Total)
+		}
 	}
 	return page, err
 }

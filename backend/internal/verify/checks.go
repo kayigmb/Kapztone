@@ -105,10 +105,21 @@ func (v *run) holderDiffers(passportID string) error {
 // returns the facilities' ids.
 func (v *run) origins(nodes []passport.Passport) ([]string, error) {
 	facilityIDs := v.originFacilities(nodes)
-	for _, id := range facilityIDs {
-		if err := v.origin(id); err != nil {
-			return nil, err
-		}
+	// One query for every origin, in tree order, instead of one per facility.
+	rows, err := v.h.Pool.Query(v.ctx,
+		`SELECT f.id::text, f.name, f.kind, ST_AsGeoJSON(f.geom), f.status, f.data_hash,
+		        o.id::text, o.name, o.status
+		 FROM facilities f JOIN organisations o ON o.id = f.organisation_id
+		 WHERE f.id = ANY($1::uuid[]) ORDER BY array_position($1::uuid[], f.id)`, facilityIDs)
+	if err != nil {
+		return nil, err
+	}
+	found, err := pgx.CollectRows(rows, scanOrigin)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range found {
+		v.origin(f)
 	}
 	return facilityIDs, nil
 }
@@ -134,37 +145,38 @@ func (v *run) originFacilities(nodes []passport.Passport) []string {
 	return facilityIDs
 }
 
+type originRow struct {
+	o                 Origin
+	status, orgStatus string
+	dataHash          *string
+}
+
+func scanOrigin(row pgx.CollectableRow) (originRow, error) {
+	var (
+		r        originRow
+		location string
+	)
+	err := row.Scan(&r.o.Facility.ID, &r.o.Facility.Name, &r.o.Facility.Kind, &location, &r.status, &r.dataHash,
+		&r.o.Organisation.ID, &r.o.Organisation.Name, &r.orgStatus)
+	r.o.Facility.Location = json.RawMessage(location)
+	return r, err
+}
+
 // origin adds one origin facility to the result and checks its status and
 // its on-chain record.
-func (v *run) origin(id string) error {
-	var (
-		o                 Origin
-		location          string
-		status, orgStatus string
-		dataHash          *string
-	)
-	err := v.h.Pool.QueryRow(v.ctx,
-		`SELECT f.id::text, f.name, f.kind, ST_AsGeoJSON(f.geom), f.status, f.data_hash,
-		        o.id::text, o.name, o.status
-		 FROM facilities f JOIN organisations o ON o.id = f.organisation_id WHERE f.id = $1::uuid`, id,
-	).Scan(&o.Facility.ID, &o.Facility.Name, &o.Facility.Kind, &location, &status, &dataHash,
-		&o.Organisation.ID, &o.Organisation.Name, &orgStatus)
-	if err != nil {
-		return err
-	}
-	o.Facility.Location = json.RawMessage(location)
+func (v *run) origin(r originRow) {
+	o, id := r.o, r.o.Facility.ID
 	v.res.Origins = append(v.res.Origins, o)
 	v.res.Route = append(v.res.Route, RoutePoint{FacilityID: o.Facility.ID, Name: o.Facility.Name,
 		Kind: o.Facility.Kind, Location: o.Facility.Location, Seq: len(v.res.Route)})
 
-	if status != facility.StatusActive {
+	if r.status != facility.StatusActive {
 		v.add(Warning, CheckOrigin, FacilitySuspended, id)
 	}
-	if orgStatus != auth.OrgVerified {
+	if r.orgStatus != auth.OrgVerified {
 		v.add(Warning, CheckOrigin, OwnerNotVerified, id)
 	}
-	v.facilityOnChain(id, dataHash)
-	return nil
+	v.facilityOnChain(id, r.dataHash)
 }
 
 func (v *run) facilityOnChain(id string, dataHash *string) {

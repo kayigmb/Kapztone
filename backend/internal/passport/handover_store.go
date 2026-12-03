@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/kayigmb/chaintrack/backend/internal/auth"
 	"github.com/kayigmb/chaintrack/backend/internal/chain"
+	"github.com/kayigmb/chaintrack/backend/internal/dbx"
 	"github.com/kayigmb/chaintrack/backend/internal/listq"
 	"github.com/kayigmb/chaintrack/backend/internal/notify"
 	"github.com/kayigmb/chaintrack/backend/internal/upload"
@@ -104,6 +105,10 @@ func party(n int) string { return fmt.Sprintf(partyFmt, n) }
 
 func handoverColumns(awaitingArg, expiredArg int) string {
 	return fmt.Sprintf(handoverColumnsFmt, awaitingArg, expiredArg)
+}
+
+func handoverRead(awaitingArg, expiredArg int) string {
+	return fmt.Sprintf(handoverReadFmt, awaitingArg, expiredArg)
 }
 
 // handoverRecord is what a handover's data hash covers.
@@ -315,10 +320,7 @@ type sentHandover struct {
 
 // insertHandover hashes the handover, signs it as the sender and stores it with its photos.
 func (s Store) insertHandover(ctx context.Context, tx pgx.Tx, sh sentHandover, in HandoverInput, photos []upload.File) (Handover, error) {
-	id, err := newID(ctx, tx)
-	if err != nil {
-		return Handover{}, err
-	}
+	id := newID()
 	dataHash, sigFrom, err := s.signSent(ctx, tx, id, sh, in, photos)
 	if err != nil {
 		return Handover{}, err
@@ -363,21 +365,22 @@ func (s Store) signSent(ctx context.Context, tx pgx.Tx, id string, sh sentHandov
 	return dataHash, sig, err
 }
 
-// addPhotos records photos already stored in the bucket against a handover.
+// addPhotos records photos already stored in the bucket against a handover,
+// all in one batch.
 func addPhotos(ctx context.Context, tx pgx.Tx, handoverID, side, userID string, photos []upload.File) ([]Photo, error) {
-	out := []Photo{}
-	for _, f := range photos {
-		p := Photo{Side: side, FileName: f.Name, ContentType: f.ContentType, SizeBytes: f.Size, SHA256: f.SHA256, StorageKey: f.Key}
-		err := tx.QueryRow(ctx,
-			`INSERT INTO handover_photos (handover_id, side, file_name, content_type, size_bytes, sha256, storage_key, uploaded_by)
-			 VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::uuid) RETURNING id::text, created_at`,
-			handoverID, side, f.Name, f.ContentType, f.Size, f.SHA256, f.Key, userID).Scan(&p.ID, &p.CreatedAt)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
+	out := make([]Photo, len(photos))
+	b := &pgx.Batch{}
+	for i, f := range photos {
+		out[i] = Photo{Side: side, FileName: f.Name, ContentType: f.ContentType, SizeBytes: f.Size, SHA256: f.SHA256, StorageKey: f.Key}
+		b.Queue(`INSERT INTO handover_photos (handover_id, side, file_name, content_type, size_bytes, sha256, storage_key, uploaded_by)
+		         VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::uuid) RETURNING id::text, created_at`,
+			handoverID, side, f.Name, f.ContentType, f.Size, f.SHA256, f.Key, userID,
+		).QueryRow(func(row pgx.Row) error { return row.Scan(&out[i].ID, &out[i].CreatedAt) })
 	}
-	return out, nil
+	if len(photos) == 0 {
+		return out, nil
+	}
+	return out, tx.SendBatch(ctx, b).Close()
 }
 
 // querier is a pool or a transaction.
@@ -504,7 +507,7 @@ func (s Store) Accept(ctx context.Context, id, toOrg, userID string, in AcceptIn
 	if err := checkReceived(ctx, tx, h, *in.ReceivedQuantity, toOrg, userID, raise); err != nil {
 		return Handover{}, err
 	}
-	if err := checkUnchanged(ctx, tx, h, nonce); err != nil {
+	if err := takeCustody(ctx, tx, h, nonce); err != nil {
 		return Handover{}, err
 	}
 	msg, err := message(h.PassportID, h.FromOrg, h.ToOrg, h.Quantity, h.DataHash, nonce, h.Deadline)
@@ -565,13 +568,17 @@ func checkReceived(ctx context.Context, tx pgx.Tx, h Handover, received int64, t
 	return raise(ctx, tx, toOrg, userID, toOrg, h.PassportID, reason, SourceRules)
 }
 
-// checkUnchanged: the passport must be exactly as it was when the sender signed.
-func checkUnchanged(ctx context.Context, tx pgx.Tx, h Handover, nonce int64) error {
+// takeCustody gives the passport to the receiver. It must have been exactly
+// as it was when the sender signed; RETURNING old (Postgres 18) reads that in
+// the same statement, and a stale passport rolls back with the transaction.
+func takeCustody(ctx context.Context, tx pgx.Tx, h Handover, nonce int64) error {
 	var holder, status string
 	var remaining, count int64
 	err := tx.QueryRow(ctx,
-		`SELECT organisation_id::text, status, remaining, handover_count FROM passports
-		 WHERE id = $1::uuid AND NOT is_deleted FOR UPDATE`, h.PassportID).Scan(&holder, &status, &remaining, &count)
+		`UPDATE passports SET organisation_id = $2::uuid, handover_count = handover_count + 1
+		 WHERE id = $1::uuid AND NOT is_deleted
+		 RETURNING old.organisation_id::text, old.status, old.remaining, old.handover_count`,
+		h.PassportID, h.ToOrg).Scan(&holder, &status, &remaining, &count)
 	if err != nil {
 		return err
 	}
@@ -581,14 +588,9 @@ func checkUnchanged(ctx context.Context, tx pgx.Tx, h Handover, nonce int64) err
 	return nil
 }
 
-// moveCustody gives the passport to the receiver, records the trace event and
-// queues both signatures for the chain.
+// moveCustody records the trace event of the move (takeCustody) and queues
+// both signatures for the chain.
 func moveCustody(ctx context.Context, tx pgx.Tx, h Handover, nonce int64, sigFrom, sigTo string) error {
-	if _, err := tx.Exec(ctx,
-		`UPDATE passports SET organisation_id = $2::uuid, handover_count = handover_count + 1 WHERE id = $1::uuid`,
-		h.PassportID, h.ToOrg); err != nil {
-		return err
-	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO trace_events (passport_id, ref_id, kind, from_org, to_org, quantity, data_hash)
 		 VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5::uuid, $6, $7)`,
@@ -618,19 +620,26 @@ func (s Store) close(ctx context.Context, id, side, orgID, userID, status, note 
 	}
 	defer tx.Rollback(ctx)
 
-	if _, _, _, err := lockAwaiting(ctx, tx, id, side, orgID); err != nil {
-		return Handover{}, err
-	}
 	if reasons == nil {
 		reasons = []string{}
 	}
-	h, err := oneHandover(tx.Query(ctx,
+	// One statement (RETURNING old, Postgres 18); one no longer awaiting rolls back.
+	// side is "to_org" or "from_org", chosen in code.
+	var (
+		was    string
+		lapsed bool
+	)
+	h, err := dbx.One(ErrNotFound, scanHandover, &was, &lapsed)(tx.Query(ctx,
 		`UPDATE handovers AS h SET status = $3, reject_reason = NULLIF($4, ''), reject_reasons = $7,
 		        responded_by = $5::uuid, responded_at = now()
-		 WHERE h.id = $6::uuid RETURNING `+handoverColumns(1, 2),
-		HandoverAwaiting, HandoverExpired, status, note, userID, id, reasons))
+		 WHERE h.id = $6::uuid AND h.`+side+` = $8::uuid AND NOT h.is_deleted
+		 RETURNING old.status, old.deadline < now(), `+handoverColumns(1, 2),
+		HandoverAwaiting, HandoverExpired, status, note, userID, id, reasons, orgID))
 	if err != nil {
 		return Handover{}, err
+	}
+	if was != HandoverAwaiting || lapsed {
+		return Handover{}, ErrHandoverClosed
 	}
 	if status == HandoverRejected {
 		if err := notify.Add(ctx, tx, h.FromOrg, notify.KindHandoverRejected, id, MsgNotifyHandoverRejected); err != nil {
@@ -679,7 +688,7 @@ func (s Store) FindHandovers(ctx context.Context, q listq.Query, gate, status, b
 		OR ($5 = '` + BoxIncoming + `' AND h.to_org = NULLIF($3, '')::uuid AND ` + shown + ` = $1)
 		OR ($5 = '` + BoxOutgoing + `' AND h.from_org = NULLIF($3, '')::uuid AND ` + shown + ` = $1)
 		OR ($5 = '` + BoxDone + `' AND ` + shown + ` <> $1))`
-	page, err := listq.Fetch(ctx, s.Pool, q, HandoverList, "SELECT "+handoverColumns(1, 2), "FROM handovers h",
+	page, err := listq.Fetch(ctx, s.Pool, q, HandoverList, "SELECT "+handoverRead(1, 2), handoversFrom,
 		[]string{party(3), `($4 = '' OR ` + shown + ` = $4)`, inBox},
 		[]any{HandoverAwaiting, HandoverExpired, gate, status, box}, scanHandover)
 	if err == nil {
@@ -690,7 +699,7 @@ func (s Store) FindHandovers(ctx context.Context, q listq.Query, gate, status, b
 
 func (s Store) GetHandover(ctx context.Context, id, gate string) (Handover, error) {
 	h, err := oneHandover(s.Pool.Query(ctx,
-		`SELECT `+handoverColumns(1, 2)+` FROM handovers h
+		`SELECT `+handoverRead(1, 2)+` `+handoversFrom+`
 		 WHERE h.id = $3::uuid AND NOT h.is_deleted AND `+party(4),
 		HandoverAwaiting, HandoverExpired, id, gate))
 	if err != nil {

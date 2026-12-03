@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/mail"
@@ -123,40 +124,46 @@ func (m *Mailer) Run(ctx context.Context) {
 }
 
 // SendPending e-mails one batch of notifications that have not been sent yet.
+//
+// The batch is claimed (leased) in one statement, sent with no transaction or
+// row lock held while the mail server talks, and the outcome written back in
+// one statement.
 func (m *Mailer) SendPending(ctx context.Context) error {
-	tx, err := m.Pool.Begin(ctx)
-	if err != nil {
+	batch, err := pendingMail(ctx, m.Pool)
+	if err != nil || len(batch) == 0 {
 		return err
 	}
-	defer tx.Rollback(ctx)
-
-	batch, err := pendingMail(ctx, tx)
-	if err != nil {
-		return err
+	claimed := make([]string, len(batch))
+	for i, p := range batch {
+		claimed[i] = p.id
 	}
+	var sent []string
 	for _, p := range batch {
 		// One message per person, greeted by name; nobody sees the others' addresses.
 		// recipients may get it twice; track per recipient if that matters.
 		for i, to := range p.to {
 			if err := m.Send(m.Addr, m.Auth, m.From, []string{to}, m.message(to, p.names[i], p.message)); err != nil {
-				// Keep what was sent, back this one off (10 s, 20 s, 40 s, ...); the rest wait for the next round.
-				if _, uerr := tx.Exec(ctx,
-					`UPDATE notifications SET mail_attempts = mail_attempts + 1,
-					        mail_next_at = now() + make_interval(secs => $2 * 2 ^ mail_attempts) WHERE id = $1::uuid`,
-					p.id, mailInterval.Seconds()); uerr != nil {
-					return uerr
-				}
-				if cerr := tx.Commit(ctx); cerr != nil {
-					return cerr
-				}
-				return err
+				// Keep what was sent, back this one off; the rest wait for the next round.
+				return errors.Join(err, m.finish(ctx, claimed, sent, p.id))
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE notifications SET emailed_at = now() WHERE id = $1::uuid`, p.id); err != nil {
-			return err
-		}
+		sent = append(sent, p.id)
 	}
-	return tx.Commit(ctx)
+	return m.finish(ctx, claimed, sent, "")
+}
+
+// finish records a claimed batch in one statement: sent ones are e-mailed,
+// failed (if not "") backs off (10 s, 20 s, 40 s, ...), and the rest are
+// released for the next round.
+func (m *Mailer) finish(ctx context.Context, claimed, sent []string, failed string) error {
+	_, err := m.Pool.Exec(ctx,
+		`UPDATE notifications SET
+		   emailed_at    = CASE WHEN id = ANY($2::uuid[]) THEN now() ELSE emailed_at END,
+		   mail_attempts = CASE WHEN id = NULLIF($3, '')::uuid THEN mail_attempts + 1 ELSE mail_attempts END,
+		   mail_next_at  = CASE WHEN id = NULLIF($3, '')::uuid THEN now() + make_interval(secs => $4 * 2 ^ mail_attempts)
+		                        WHEN id = ANY($2::uuid[]) THEN mail_next_at END
+		 WHERE id = ANY($1::uuid[])`, claimed, sent, failed, mailInterval.Seconds())
+	return err
 }
 
 type pendingNote struct {
@@ -164,11 +171,13 @@ type pendingNote struct {
 	to, names   []string // same order
 }
 
-// pendingMail locks the next batch with its recipients. SKIP LOCKED: two API
-// processes never pick the same notification.
-func pendingMail(ctx context.Context, tx pgx.Tx) ([]pendingNote, error) {
-	rows, err := tx.Query(ctx,
-		`SELECT n.id::text, n.message, COALESCE(r.emails, '{}'), COALESCE(r.names, '{}')
+// pendingMail claims the next batch with its recipients: it leases the rows
+// (mail_next_at moves mailLease ahead) in the same statement. SKIP LOCKED: two
+// API processes never pick the same notification.
+func pendingMail(ctx context.Context, db *pgxpool.Pool) ([]pendingNote, error) {
+	rows, err := db.Query(ctx,
+		`WITH c AS (
+		 SELECT n.id, n.message, COALESCE(r.emails, '{}') AS emails, COALESCE(r.names, '{}') AS names, n.created_at
 		 FROM notifications n
 		 LEFT JOIN LATERAL (
 		   SELECT array_agg(u.email::text ORDER BY u.email) AS emails, array_agg(u.name ORDER BY u.email) AS names
@@ -177,7 +186,10 @@ func pendingMail(ctx context.Context, tx pgx.Tx) ([]pendingNote, error) {
 		     AND NOT u.is_deleted AND u.status = $3 AND u.email_notifications) r ON true
 		 WHERE n.emailed_at IS NULL AND n.created_at > now() - make_interval(secs => $1) AND NOT n.is_deleted
 		   AND n.mail_attempts < $4 AND (n.mail_next_at IS NULL OR n.mail_next_at <= now())
-		 ORDER BY n.created_at LIMIT $2 FOR UPDATE OF n SKIP LOCKED`, mailMaxAge.Seconds(), mailBatch, auth.UserActive, mailMaxAttempts)
+		 ORDER BY n.created_at LIMIT $2 FOR UPDATE OF n SKIP LOCKED),
+		 lease AS (UPDATE notifications SET mail_next_at = now() + make_interval(secs => $5) FROM c WHERE notifications.id = c.id)
+		 SELECT id::text, message, emails, names FROM c ORDER BY created_at`,
+		mailMaxAge.Seconds(), mailBatch, auth.UserActive, mailMaxAttempts, mailLease.Seconds())
 	if err != nil {
 		return nil, err
 	}

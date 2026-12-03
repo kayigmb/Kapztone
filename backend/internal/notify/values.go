@@ -37,6 +37,9 @@ const (
 	// not send out a backlog.
 	mailMaxAge = 24 * time.Hour
 	mailBatch  = 20
+	// A claimed batch is hidden from other mailers this long while it is sent;
+	// a mailer that dies mid-batch leaves it to be retried after that.
+	mailLease = 10 * time.Minute
 	// A notification whose e-mail failed this many times is never e-mailed.
 	mailMaxAttempts = 5
 

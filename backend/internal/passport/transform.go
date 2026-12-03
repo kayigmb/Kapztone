@@ -278,16 +278,11 @@ func (j *transformJob) checkYield(totalIn int64) error {
 // plan gives the transform and each output an id and a data hash.
 func (j *transformJob) plan(ctx context.Context) error {
 	var err error
-	if j.id, err = newID(ctx, j.tx); err != nil {
-		return err
-	}
+	j.id = newID()
 	outputs := make([]made, len(j.in.Outputs))
 	j.queued = make([]chain.TransformOutput, len(j.in.Outputs))
 	for i, out := range j.in.Outputs {
-		outID, err := newID(ctx, j.tx)
-		if err != nil {
-			return err
-		}
+		outID := newID()
 		hash, err := chain.DataHash(outputRecord{outID, j.orgID, j.id, "", j.commodity, j.unit, out.Quantity})
 		if err != nil {
 			return err
@@ -330,48 +325,42 @@ const transformEvent = `INSERT INTO trace_events (passport_id, ref_id, kind, fro
 
 // consumeInputs takes what was used from each input; one used up entirely is
 // consumed, as the contract marks it.
+// All three writes per input go in one batch: one round trip, not three per input.
 func (j *transformJob) consumeInputs(ctx context.Context) error {
+	b := &pgx.Batch{}
 	for _, u := range j.used {
-		if _, err := j.tx.Exec(ctx,
-			`UPDATE passports SET remaining = remaining - $2,
-			        status = CASE WHEN remaining = $2 THEN $3 ELSE status END
-			 WHERE id = $1::uuid`, u.PassportID, u.QuantityUsed, StatusConsumed); err != nil {
-			return err
-		}
-		if _, err := j.tx.Exec(ctx,
-			`INSERT INTO transform_inputs (transform_id, passport_id, quantity_used) VALUES ($1::uuid, $2::uuid, $3)`,
-			j.id, u.PassportID, u.QuantityUsed); err != nil {
-			return err
-		}
-		if _, err := j.tx.Exec(ctx, transformEvent, u.PassportID, j.id, EventTransform, j.orgID, nil, u.QuantityUsed, j.dataHash); err != nil {
-			return err
-		}
+		b.Queue(`UPDATE passports SET remaining = remaining - $2,
+		                status = CASE WHEN remaining = $2 THEN $3 ELSE status END
+		         WHERE id = $1::uuid`, u.PassportID, u.QuantityUsed, StatusConsumed)
+		b.Queue(`INSERT INTO transform_inputs (transform_id, passport_id, quantity_used) VALUES ($1::uuid, $2::uuid, $3)`,
+			j.id, u.PassportID, u.QuantityUsed)
+		b.Queue(transformEvent, u.PassportID, j.id, EventTransform, j.orgID, nil, u.QuantityUsed, j.dataHash)
 	}
-	return nil
+	return j.tx.SendBatch(ctx, b).Close()
 }
 
+// createOutputs reserves every lot code at once, then writes each output and
+// its journey event in one batch.
 func (j *transformJob) createOutputs(ctx context.Context) ([]Passport, error) {
-	var out []Passport
-	for _, q := range j.queued {
-		code, err := nextCode(ctx, j.tx, j.orgID, j.now)
-		if err != nil {
-			return nil, err
-		}
-		p, err := onePassport(j.tx.Query(ctx,
-			`INSERT INTO passports AS p (id, organisation_id, transform_id, commodity, unit,
-			                             quantity, remaining, status, data_hash, issued_by, code)
-			 VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $6, $7, $8, $9::uuid, $10)
-			 RETURNING `+columns,
-			q.PassportID, j.orgID, j.id, j.commodity, j.unit, q.Quantity, StatusActive, q.DataHash, j.userID, code))
-		if err != nil {
-			return nil, err
-		}
-		if _, err := j.tx.Exec(ctx, transformEvent, q.PassportID, j.id, EventTransform, nil, j.orgID, q.Quantity, q.DataHash); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
+	codes, err := nextCodes(ctx, j.tx, j.orgID, j.now, len(j.queued))
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	out := make([]Passport, len(j.queued))
+	b := &pgx.Batch{}
+	for i, q := range j.queued {
+		b.Queue(`INSERT INTO passports AS p (id, organisation_id, transform_id, commodity, unit,
+		                                     quantity, remaining, status, data_hash, issued_by, code)
+		         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $6, $7, $8, $9::uuid, $10)
+		         RETURNING `+columns,
+			q.PassportID, j.orgID, j.id, j.commodity, j.unit, q.Quantity, StatusActive, q.DataHash, j.userID, codes[i],
+		).Query(func(rows pgx.Rows) (err error) {
+			out[i], err = onePassport(rows, nil)
+			return err
+		})
+		b.Queue(transformEvent, q.PassportID, j.id, EventTransform, nil, j.orgID, q.Quantity, q.DataHash)
+	}
+	return out, j.tx.SendBatch(ctx, b).Close()
 }
 
 // Genealogy is a passport's family tree in one direction.
@@ -414,7 +403,7 @@ const (
 // may see its tree: the point of a passport is that its history can be checked.
 func (s Store) Genealogy(ctx context.Context, id, gate, direction string) (Genealogy, error) {
 	if _, err := onePassport(s.Pool.Query(ctx,
-		`SELECT `+columns+` FROM passports p WHERE p.id = $1::uuid AND NOT p.is_deleted AND `+visible(2), id, gate)); err != nil {
+		`SELECT `+readColumns+` `+passportsFrom+` WHERE p.id = $1::uuid AND NOT p.is_deleted AND `+visible(2), id, gate)); err != nil {
 		return Genealogy{}, err
 	}
 	cte := ancestorsCTE
@@ -422,7 +411,7 @@ func (s Store) Genealogy(ctx context.Context, id, gate, direction string) (Genea
 		cte = descendantsCTE
 	}
 	rows, err := s.Pool.Query(ctx, cte+`
-		SELECT `+columns+` FROM passports p
+		SELECT `+readColumns+` `+passportsFrom+`
 		WHERE p.id IN (SELECT id FROM tree) AND NOT p.is_deleted ORDER BY p.created_at, p.id`, id)
 	if err != nil {
 		return Genealogy{}, err

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -107,24 +108,40 @@ var (
 )
 
 const (
-	columns = `p.id::text, p.code, p.organisation_id::text, p.facility_id::text, p.transform_id::text, COALESCE(p.template_id::text, ''), p.commodity,
+	passportBase = `p.id::text, p.code, p.organisation_id::text, p.facility_id::text, p.transform_id::text, COALESCE(p.template_id::text, ''), p.commodity,
 	           p.unit, p.quantity, p.remaining, p.period, p.status, p.data_hash, p.handover_count,
-	           p.tx_hash, p.anchored_at, p.created_at, p.updated_at,
+	           p.tx_hash, p.anchored_at, p.created_at, p.updated_at`
+	// columns is for RETURNING, which cannot join: the names come from subqueries.
+	columns = passportBase + `,
 	           (SELECT o.name FROM organisations o WHERE o.id = p.organisation_id),
 	           (SELECT u.name FROM users u WHERE u.id = p.issued_by)`
+	// readColumns with passportsFrom: reads join the names once instead.
+	readColumns   = passportBase + `, po.name, pu.name`
+	passportsFrom = `FROM passports p LEFT JOIN organisations po ON po.id = p.organisation_id
+	                 LEFT JOIN users pu ON pu.id = p.issued_by`
 
 	// An awaiting handover past its deadline reads as expired ($%[1]d = awaiting, $%[2]d = expired).
-	handoverColumnsFmt = `h.id::text, h.passport_id::text, h.from_org::text, h.to_org::text, h.stage, h.quantity, h.note,
+	handoverBaseFmt = `h.id::text, h.passport_id::text, h.from_org::text, h.to_org::text, h.stage, h.quantity, h.note,
 	           h.data_hash, h.deadline,
 	           CASE WHEN h.status = $%[1]d AND h.deadline < now() THEN $%[2]d ELSE h.status END,
 	           true, h.sig_to IS NOT NULL, h.reject_reason, h.reject_reasons, h.responded_at, h.tx_hash, h.anchored_at,
 	           h.created_at, h.updated_at, h.split_from::text, h.lat, h.lon, h.received_quantity,
-	           h.receiver_lat, h.receiver_lon, h.seal_number, h.checklist,
+	           h.receiver_lat, h.receiver_lon, h.seal_number, h.checklist`
+	// handoverColumnsFmt is for RETURNING, which cannot join: names come from subqueries.
+	handoverColumnsFmt = handoverBaseFmt + `,
 	           (SELECT o.name FROM organisations o WHERE o.id = h.from_org),
 	           (SELECT o.name FROM organisations o WHERE o.id = h.to_org),
 	           (SELECT u.name FROM users u WHERE u.id = h.created_by), h.to_user::text,
 	           (SELECT u.name FROM users u WHERE u.id = h.to_user),
 	           (SELECT u.name FROM users u WHERE u.id = h.responded_by)`
+	// handoverReadFmt with handoversFrom: reads join the names once instead.
+	handoverReadFmt = handoverBaseFmt + `, hfo.name, hto.name, hcu.name, h.to_user::text, htu.name, hru.name`
+	handoversFrom   = `FROM handovers h
+	           LEFT JOIN organisations hfo ON hfo.id = h.from_org
+	           LEFT JOIN organisations hto ON hto.id = h.to_org
+	           LEFT JOIN users hcu ON hcu.id = h.created_by
+	           LEFT JOIN users htu ON htu.id = h.to_user
+	           LEFT JOIN users hru ON hru.id = h.responded_by`
 
 	// visibleFmt: who may see a passport. Its holder, anyone it passed through,
 	// and the receiver of a handover still awaiting an answer (they must be
@@ -148,20 +165,26 @@ func scan(row pgx.CollectableRow) (Passport, error) {
 	return p, err
 }
 
-// eventColumns: a journey event and the people in it, found through what it
-// refers to (ref_id): the passport issued, the handover, the transform, the flag.
-var eventColumns = `e.id::text, e.kind, e.from_org::text, e.to_org::text, e.quantity, e.data_hash, e.tx_hash, e.created_at,
-	(SELECT u.name FROM users u WHERE u.id = CASE e.kind
+// eventColumns with eventsFrom: a journey event and the people in it, found
+// through what it refers to (ref_id): the passport issued, the handover, the
+// transform, the flag. Each name is one join, not a subquery per row.
+const (
+	eventColumns = `e.id::text, e.kind, e.from_org::text, e.to_org::text, e.quantity, e.data_hash, e.tx_hash, e.created_at,
+	by_u.name, resp_u.name, from_o.name, to_o.name`
+	eventsFrom = `FROM trace_events e
+	LEFT JOIN handovers eh ON e.kind = '` + EventHandover + `' AND eh.id = e.ref_id
+	LEFT JOIN LATERAL (SELECT CASE e.kind
 	   WHEN '` + EventIssue + `' THEN (SELECT issued_by FROM passports WHERE id = e.ref_id)
-	   WHEN '` + EventHandover + `' THEN (SELECT created_by FROM handovers WHERE id = e.ref_id)
+	   WHEN '` + EventHandover + `' THEN eh.created_by
 	   WHEN '` + EventTransform + `' THEN (SELECT created_by FROM transforms WHERE id = e.ref_id)
 	   WHEN '` + EventFlag + `' THEN (SELECT raised_by FROM flags WHERE id = e.ref_id)
 	   WHEN '` + EventRevoke + `' THEN (SELECT resolved_by FROM flags WHERE id = e.ref_id)
-	 END),
-	(SELECT u.name FROM handovers h JOIN users u ON u.id = h.responded_by
-	 WHERE e.kind = '` + EventHandover + `' AND h.id = e.ref_id),
-	(SELECT o.name FROM organisations o WHERE o.id = e.from_org),
-	(SELECT o.name FROM organisations o WHERE o.id = e.to_org)`
+	 END AS by_id) x ON true
+	LEFT JOIN users by_u ON by_u.id = x.by_id
+	LEFT JOIN users resp_u ON resp_u.id = eh.responded_by
+	LEFT JOIN organisations from_o ON from_o.id = e.from_org
+	LEFT JOIN organisations to_o ON to_o.id = e.to_org`
+)
 
 func scanEvent(row pgx.CollectableRow) (Event, error) {
 	var e Event
@@ -184,10 +207,9 @@ func one[T any](rows pgx.Rows, err error, scan pgx.RowToFunc[T]) (T, error) {
 
 func onePassport(rows pgx.Rows, err error) (Passport, error) { return one(rows, err, scan) }
 
-func newID(ctx context.Context, tx pgx.Tx) (id string, err error) {
-	err = tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&id)
-	return id, err
-}
+// newID makes a time-ordered UUIDv7 in Go, the same kind the tables default
+// to (uuidv7(), Postgres 18): no round trip to the database for an id.
+func newID() string { return uuid.Must(uuid.NewV7()).String() }
 
 type Store struct {
 	Pool *pgxpool.Pool
@@ -261,9 +283,7 @@ func lockOrigin(ctx context.Context, tx pgx.Tx, orgID, facilityID string, now ti
 // insertIssued writes the passport, its ISSUE trace event and its chain item.
 func insertIssued(ctx context.Context, tx pgx.Tx, rec issueRecord, userID string, now time.Time) (Passport, error) {
 	var err error
-	if rec.ID, err = newID(ctx, tx); err != nil {
-		return Passport{}, err
-	}
+	rec.ID = newID()
 	hash, err := chain.DataHash(rec)
 	if err != nil {
 		return Passport{}, err
@@ -304,19 +324,19 @@ func (s Store) Find(ctx context.Context, q listq.Query, gate, status string, inv
 		where = `(` + where + ` OR EXISTS (SELECT 1 FROM handovers h WHERE h.passport_id = p.id AND NOT h.is_deleted
 		           AND (h.from_org = NULLIF($1, '')::uuid OR h.to_org = NULLIF($1, '')::uuid)))`
 	}
-	return listq.Fetch(ctx, s.Pool, q, List, "SELECT "+columns, "FROM passports p",
+	return listq.Fetch(ctx, s.Pool, q, List, "SELECT "+readColumns, passportsFrom,
 		[]string{where, `($2 = '' OR p.status = $2)`}, []any{gate, status}, scan)
 }
 
 // Get returns one passport with its journey.
 func (s Store) Get(ctx context.Context, id, gate string) (Passport, error) {
 	p, err := onePassport(s.Pool.Query(ctx,
-		`SELECT `+columns+` FROM passports p WHERE p.id = $1::uuid AND NOT p.is_deleted AND `+visible(2), id, gate))
+		`SELECT `+readColumns+` `+passportsFrom+` WHERE p.id = $1::uuid AND NOT p.is_deleted AND `+visible(2), id, gate))
 	if err != nil {
 		return Passport{}, err
 	}
 	rows, err := s.Pool.Query(ctx,
-		`SELECT `+eventColumns+` FROM trace_events e
+		`SELECT `+eventColumns+` `+eventsFrom+`
 		 WHERE e.passport_id = $1::uuid AND NOT e.is_deleted ORDER BY e.created_at, e.id`, id)
 	if err != nil {
 		return Passport{}, err

@@ -99,15 +99,12 @@ func scan(row pgx.CollectableRow) (Facility, error) {
 	return f, err
 }
 
-func one(rows pgx.Rows, err error) (Facility, error) {
-	if err != nil {
-		return Facility{}, err
-	}
-	f, err := pgx.CollectExactlyOneRow(rows, scan)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Facility{}, ErrNotFound
-	}
-	return f, err
+func one(rows pgx.Rows, err error) (Facility, error) { return oneWas()(rows, err) }
+
+// oneWas collects exactly one facility from an UPDATE ... RETURNING old.x, columns
+// (Postgres 18), scanning the leading old values into old.
+func oneWas(old ...any) func(pgx.Rows, error) (Facility, error) {
+	return dbx.One(ErrNotFound, scan, old...)
 }
 
 type Store struct {
@@ -236,27 +233,21 @@ func (s Store) Approve(ctx context.Context, id, userID string) (Facility, error)
 	}
 	defer tx.Rollback(ctx)
 
-	var status, orgID, dataHash string
-	err = tx.QueryRow(ctx,
-		`SELECT status, organisation_id::text, data_hash FROM facilities
-		 WHERE id = $1::uuid AND NOT is_deleted FOR UPDATE`, id).Scan(&status, &orgID, &dataHash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Facility{}, ErrNotFound
-	}
+	// One statement: update, and read what the status was (Postgres 18 RETURNING old).
+	// A facility that was not pending rolls back with the transaction.
+	var was, dataHash string
+	f, err := oneWas(&was, &dataHash)(tx.Query(ctx,
+		`UPDATE facilities AS f SET status = $2, approved_by = $3::uuid, approved_at = now()
+		 WHERE f.id = $1::uuid AND NOT f.is_deleted RETURNING old.status, f.data_hash, `+columns,
+		id, StatusActive, userID))
 	if err != nil {
 		return Facility{}, err
 	}
-	if status != StatusPending {
+	if was != StatusPending {
 		return Facility{}, ErrNotPending
 	}
-	f, err := one(tx.Query(ctx,
-		`UPDATE facilities AS f SET status = $2, approved_by = $3::uuid, approved_at = now()
-		 WHERE f.id = $1::uuid RETURNING `+columns, id, StatusActive, userID))
-	if err != nil {
-		return Facility{}, err
-	}
 	err = chain.Enqueue(ctx, tx, chain.KindFacilityRegister, id, chain.FacilityRegister{
-		FacilityID: id, OrgID: orgID, DataHash: dataHash,
+		FacilityID: id, OrgID: f.OrganisationID, DataHash: dataHash,
 	})
 	if err != nil {
 		return Facility{}, err
@@ -269,27 +260,15 @@ func (s Store) Approve(ctx context.Context, id, userID string) (Facility, error)
 // document it replaces ("" if none), for the caller to remove. The facility's
 // data hash keeps the facts as first registered.
 func (s Store) SetLicence(ctx context.Context, id, gate string, l Licence, validTo string) (Facility, string, error) {
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return Facility{}, "", err
-	}
-	defer tx.Rollback(ctx)
-
+	// One statement, no transaction: RETURNING old (Postgres 18) hands back the key it replaced.
 	var old *string
-	err = tx.QueryRow(ctx,
-		`SELECT f.licence_storage_key FROM facilities f
-		 WHERE f.id = $1::uuid AND NOT f.is_deleted AND `+auth.GateSQL(gateColumn, 2)+` FOR UPDATE`, id, gate).Scan(&old)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Facility{}, "", ErrNotFound
-	}
-	if err != nil {
-		return Facility{}, "", err
-	}
-	f, err := one(tx.Query(ctx,
-		`UPDATE facilities AS f SET licence_file_name = $2, licence_content_type = $3, licence_size_bytes = $4,
-		        licence_sha256 = $5, licence_storage_key = $6,
-		        licence_valid_to = COALESCE(NULLIF($7, '')::date, f.licence_valid_to)
-		 WHERE f.id = $1::uuid RETURNING `+columns, id, l.FileName, l.ContentType, l.SizeBytes, l.SHA256, l.StorageKey, validTo))
+	f, err := oneWas(&old)(s.Pool.Query(ctx,
+		`UPDATE facilities AS f SET licence_file_name = $3, licence_content_type = $4, licence_size_bytes = $5,
+		        licence_sha256 = $6, licence_storage_key = $7,
+		        licence_valid_to = COALESCE(NULLIF($8, '')::date, f.licence_valid_to)
+		 WHERE f.id = $1::uuid AND NOT f.is_deleted AND `+auth.GateSQL(gateColumn, 2)+`
+		 RETURNING old.licence_storage_key, `+columns,
+		id, gate, l.FileName, l.ContentType, l.SizeBytes, l.SHA256, l.StorageKey, validTo))
 	if err != nil {
 		return Facility{}, "", err
 	}
@@ -297,7 +276,7 @@ func (s Store) SetLicence(ctx context.Context, id, gate string, l Licence, valid
 	if old != nil {
 		replaced = *old
 	}
-	return f, replaced, tx.Commit(ctx)
+	return f, replaced, nil
 }
 
 // Find returns facilities visible through the gate, optionally by status and map window.
@@ -326,25 +305,17 @@ func (s Store) SetStatus(ctx context.Context, id, gate, status string) (Facility
 	}
 	defer tx.Rollback(ctx)
 
+	// A pending facility rolls back with the transaction (RETURNING old, Postgres 18).
 	var was string
-	err = tx.QueryRow(ctx,
-		`SELECT f.status FROM facilities f
-		 WHERE f.id = $1::uuid AND NOT f.is_deleted AND `+auth.GateSQL(gateColumn, 2)+` FOR UPDATE`, id, gate).Scan(&was)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Facility{}, ErrNotFound
-	}
+	f, err := oneWas(&was)(tx.Query(ctx,
+		`UPDATE facilities AS f SET status = $3
+		 WHERE f.id = $1::uuid AND NOT f.is_deleted AND `+auth.GateSQL(gateColumn, 2)+`
+		 RETURNING old.status, `+columns, id, gate, status))
 	if err != nil {
 		return Facility{}, err
 	}
 	if was == StatusPending {
 		return Facility{}, ErrPending
-	}
-	f, err := one(tx.Query(ctx,
-		`UPDATE facilities AS f SET status = $3
-		 WHERE f.id = $1::uuid AND NOT f.is_deleted AND `+auth.GateSQL(gateColumn, 2)+`
-		 RETURNING `+columns, id, gate, status))
-	if err != nil {
-		return Facility{}, err
 	}
 	err = chain.Enqueue(ctx, tx, chain.KindFacilitySuspended, id, chain.FacilitySuspended{
 		FacilityID: id, Suspended: status == StatusSuspended,
@@ -461,30 +432,21 @@ func (s Store) UpdateKind(ctx context.Context, key string, in Kind) (Kind, error
 // DeleteKind removes a kind nobody uses. Facilities and templates keep
 // referencing their kinds, so an in-use kind is refused, not cascade-deleted.
 func (s Store) DeleteKind(ctx context.Context, key string) error {
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
+	tag, err := s.Pool.Exec(ctx,
+		`UPDATE facility_kinds SET is_deleted = true, active = false
+		 WHERE key = $1 AND NOT is_deleted
+		   AND NOT EXISTS (SELECT 1 FROM facilities WHERE kind = $1 AND NOT is_deleted)`, key)
+	if err != nil || tag.RowsAffected() == 1 {
 		return err
 	}
-	defer tx.Rollback(ctx)
-	var found string
-	err = tx.QueryRow(ctx, `SELECT key FROM facility_kinds WHERE key = $1 AND NOT is_deleted FOR UPDATE`, key).Scan(&found)
-	if errors.Is(err, pgx.ErrNoRows) {
+	// Refused: one more read, on this path only, to say why.
+	var exists bool
+	if err := s.Pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM facility_kinds WHERE key = $1 AND NOT is_deleted)`, key).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
 		return ErrNotFound
 	}
-	if err != nil {
-		return err
-	}
-	var used bool
-	err = tx.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM facilities WHERE kind = $1 AND NOT is_deleted)`, key).Scan(&used)
-	if err != nil {
-		return err
-	}
-	if used {
-		return ErrKindInUse
-	}
-	if _, err := tx.Exec(ctx, `UPDATE facility_kinds SET is_deleted = true, active = false WHERE key = $1`, key); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return ErrKindInUse
 }

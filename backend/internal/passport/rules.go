@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/kayigmb/chaintrack/backend/internal/chain"
+	"github.com/kayigmb/chaintrack/backend/internal/dbx"
 	"github.com/kayigmb/chaintrack/backend/internal/httpx"
 )
 
@@ -26,10 +27,7 @@ func queueSplitYield(ctx context.Context, tx pgx.Tx, commodity string) error {
 	if err != nil || queued {
 		return err
 	}
-	id, err := newID(ctx, tx) // the outbox wants an id; a yield has none of its own
-	if err != nil {
-		return err
-	}
+	id := newID() // the outbox wants an id; a yield has none of its own
 	return chain.Enqueue(ctx, tx, chain.KindMaxYieldSet, id,
 		chain.MaxYieldSet{Commodity: commodity, Stage: StageSplit, PartsPerMillion: chain.YieldScale})
 }
@@ -53,17 +51,33 @@ func noOpenHandover(ctx context.Context, tx pgx.Tx, passportID string) error {
 // The number shows how many lots the organisation made that year; accepted
 // for the MVP.
 func nextCode(ctx context.Context, tx pgx.Tx, orgID string, now time.Time) (string, error) {
-	var slug string
-	if err := tx.QueryRow(ctx, `SELECT slug FROM organisations WHERE id = $1::uuid`, orgID).Scan(&slug); err != nil {
+	codes, err := nextCodes(ctx, tx, orgID, now, 1)
+	if err != nil {
 		return "", err
 	}
+	return codes[0], nil
+}
+
+// nextCodes takes the organisation's next n lot codes in one counter bump.
+func nextCodes(ctx context.Context, tx pgx.Tx, orgID string, now time.Time, n int) ([]string, error) {
+	var slug string
+	if err := tx.QueryRow(ctx, `SELECT slug FROM organisations WHERE id = $1::uuid`, orgID).Scan(&slug); err != nil {
+		return nil, err
+	}
 	// Counted per prefix, not per organisation: two that share one never collide.
-	var n int
+	var first int
 	err := tx.QueryRow(ctx,
-		`INSERT INTO code_counters (prefix, year, next) VALUES ($1, $2, 2)
-		 ON CONFLICT (prefix, year) WHERE NOT is_deleted DO UPDATE SET next = code_counters.next + 1
-		 RETURNING next - 1`, ShortCode(slug), now.UTC().Year()).Scan(&n)
-	return LotCode(slug, now, n), err
+		`INSERT INTO code_counters (prefix, year, next) VALUES ($1, $2, 1 + $3::int)
+		 ON CONFLICT (prefix, year) WHERE NOT is_deleted DO UPDATE SET next = code_counters.next + $3::int
+		 RETURNING next - $3::int`, ShortCode(slug), now.UTC().Year(), n).Scan(&first)
+	if err != nil {
+		return nil, err
+	}
+	codes := make([]string, n)
+	for i := range codes {
+		codes[i] = LotCode(slug, now, first+i)
+	}
+	return codes, nil
 }
 
 // Resolve turns a passport id or lot code into the id. Anything that is not
@@ -91,13 +105,19 @@ func (s Store) Retire(ctx context.Context, id, orgID string) (Passport, error) {
 	}
 	defer tx.Rollback(ctx)
 
-	if err := lockHeldActive(ctx, tx, id, orgID); err != nil {
+	// One statement (RETURNING old, Postgres 18): only the holder's row matches,
+	// and a passport that was not active rolls back with the transaction.
+	var was string
+	p, err := dbx.One(ErrNotHolder, scan, &was)(tx.Query(ctx,
+		`UPDATE passports AS p SET status = $2 WHERE p.id = $1::uuid AND p.organisation_id = $3::uuid AND NOT p.is_deleted
+		 RETURNING old.status, `+columns, id, StatusRetired, orgID))
+	if err != nil {
 		return Passport{}, err
 	}
-
-	p, err := onePassport(tx.Query(ctx,
-		`UPDATE passports AS p SET status = $2 WHERE p.id = $1::uuid RETURNING `+columns, id, StatusRetired))
-	if err != nil {
+	if was != StatusActive {
+		return Passport{}, ErrNotActive
+	}
+	if err := noOpenHandover(ctx, tx, id); err != nil {
 		return Passport{}, err
 	}
 	var eventID string
@@ -113,21 +133,4 @@ func (s Store) Retire(ctx context.Context, id, orgID string) (Passport, error) {
 		return Passport{}, err
 	}
 	return p, tx.Commit(ctx)
-}
-
-// lockHeldActive locks a passport the organisation holds, active and with no handover open.
-func lockHeldActive(ctx context.Context, tx pgx.Tx, id, orgID string) error {
-	var holder, status string
-	err := tx.QueryRow(ctx,
-		`SELECT organisation_id::text, status FROM passports WHERE id = $1::uuid AND NOT is_deleted FOR UPDATE`, id,
-	).Scan(&holder, &status)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows) || (err == nil && holder != orgID):
-		return ErrNotHolder
-	case err != nil:
-		return err
-	case status != StatusActive:
-		return ErrNotActive
-	}
-	return noOpenHandover(ctx, tx, id)
 }

@@ -21,7 +21,7 @@ jobs:
       TEST_REDIS_URL: redis://localhost:6379/1
     services:
       db:
-        image: postgis/postgis:16-3.4
+        image: postgis/postgis:19-3.7
         env:
           POSTGRES_USER: chaintrack
           POSTGRES_PASSWORD: chaintrack

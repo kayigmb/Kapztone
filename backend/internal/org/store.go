@@ -323,7 +323,22 @@ func (s Store) Review(ctx context.Context, id string, rv Review, reviewerID stri
 	}
 	defer tx.Rollback(ctx)
 
-	was, hasKey, err := lockForReview(ctx, tx, id)
+	// One statement (RETURNING old, Postgres 18): the decision, a first-time
+	// verified organisation's signing key, and what status and key it had before.
+	// It locks the row, so a concurrent upload or review cannot interleave; any
+	// refusal below rolls it back.
+	var (
+		was    string
+		hasKey bool
+	)
+	o, err := dbx.One(ErrNotFound, scanOrg, &was, &hasKey)(tx.Query(ctx,
+		`UPDATE organisations AS o
+		 SET status = $2, reviewed_by = $3::uuid, reviewed_at = now(), review_reason = NULLIF($4, ''),
+		     signing_address = CASE WHEN o.signing_address IS NULL AND $2 = $5 THEN $6 ELSE o.signing_address END,
+		     signing_key     = CASE WHEN o.signing_address IS NULL AND $2 = $5 THEN $7 ELSE o.signing_key END
+		 WHERE o.id = $1::uuid AND NOT o.is_deleted
+		 RETURNING old.status, old.signing_address IS NOT NULL, `+orgColumns,
+		id, rv.Decision, reviewerID, rv.Reason, StatusVerified, key.Address, key.Sealed))
 	if err != nil {
 		return Organisation{}, err
 	}
@@ -335,35 +350,11 @@ func (s Store) Review(ctx context.Context, id string, rv Review, reviewerID stri
 	if err := queueVerifiedFlip(ctx, tx, id, was, rv.Decision, hasKey); err != nil {
 		return Organisation{}, err
 	}
-
-	rows, err := tx.Query(ctx,
-		`UPDATE organisations AS o
-		 SET status = $2, reviewed_by = $3::uuid, reviewed_at = now(), review_reason = NULLIF($4, '')
-		 WHERE o.id = $1::uuid RETURNING `+orgColumns, id, rv.Decision, reviewerID, rv.Reason)
-	if err != nil {
-		return Organisation{}, err
-	}
-	o, err := pgx.CollectExactlyOneRow(rows, scanOrg)
-	if err != nil {
-		return Organisation{}, err
-	}
 	return o, tx.Commit(ctx)
 }
 
-// lockForReview locks the organisation so a concurrent upload or review cannot interleave.
-func lockForReview(ctx context.Context, tx pgx.Tx, id string) (status string, hasKey bool, err error) {
-	var address *string
-	err = tx.QueryRow(ctx,
-		`SELECT status, signing_address FROM organisations WHERE id = $1::uuid AND NOT is_deleted FOR UPDATE`, id,
-	).Scan(&status, &address)
-	if err != nil {
-		return "", false, notFound(err)
-	}
-	return status, address != nil, nil
-}
-
-// prepareVerification needs at least one document, and gives a first-time
-// verified organisation its signing key, registered on chain.
+// prepareVerification needs at least one document, and registers a first-time
+// verified organisation's new signing key (stored by Review) on chain.
 func prepareVerification(ctx context.Context, tx pgx.Tx, id string, hasKey bool, key NewKey) error {
 	var docs int
 	err := tx.QueryRow(ctx,
@@ -376,11 +367,6 @@ func prepareVerification(ctx context.Context, tx pgx.Tx, id string, hasKey bool,
 	}
 	if hasKey {
 		return nil
-	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE organisations SET signing_address = $2, signing_key = $3 WHERE id = $1::uuid`,
-		id, key.Address, key.Sealed); err != nil {
-		return err
 	}
 	return chain.Enqueue(ctx, tx, chain.KindOrgRegister, id, chain.OrgRegister{OrgID: id, Signer: key.Address})
 }
@@ -448,14 +434,7 @@ func (s Store) SetAccreditations(ctx context.Context, orgID string, grants []Gra
 	if err := lockIssuer(ctx, tx, orgID, len(grants) > 0); err != nil {
 		return nil, err
 	}
-	current, err := accreditationsOf(ctx, tx, orgID)
-	if err != nil {
-		return nil, err
-	}
-	if err := applyGrants(ctx, tx, orgID, current, grants); err != nil {
-		return nil, err
-	}
-	if err := withdrawMissing(ctx, tx, orgID, current, grants); err != nil {
+	if err := mergeGrants(ctx, tx, orgID, grants); err != nil {
 		return nil, err
 	}
 	list, err := accreditationsOf(ctx, tx, orgID)
@@ -485,50 +464,49 @@ func queueAccreditation(ctx context.Context, tx pgx.Tx, orgID, id, certType stri
 		chain.OrgAccredited{OrgID: orgID, Type: certType, ValidFrom: from, ValidTo: to})
 }
 
-// applyGrants inserts new types and updates changed windows; unchanged ones are left alone.
-func applyGrants(ctx context.Context, tx pgx.Tx, orgID string, current []Accreditation, grants []Grant) error {
-	for _, g := range grants {
-		i := slices.IndexFunc(current, func(a Accreditation) bool { return a.Type == g.Type })
-		if i >= 0 && current[i].ValidFrom.Equal(g.ValidFrom) && current[i].ValidTo.Equal(g.ValidTo) {
-			continue
-		}
-		id, err := upsertGrant(ctx, tx, orgID, current, i, g)
-		if err != nil {
-			return err
-		}
-		if err := queueAccreditation(ctx, tx, orgID, id, g.Type, g.ValidFrom.Unix(), g.ValidTo.Unix()); err != nil {
-			return err
-		}
+// mergeGrants makes the organisation's live accreditations exactly grants in
+// one MERGE (Postgres 17): new types are inserted, changed windows updated,
+// missing types withdrawn, unchanged ones left alone. Each change is queued;
+// a withdrawn type with no window (0, 0). lockIssuer's row lock serialises callers.
+//
+// ponytail: WHEN NOT MATCHED BY SOURCE reads every accreditation row (all
+// organisations); fine at this size, scope the target with a view if it grows.
+func mergeGrants(ctx context.Context, tx pgx.Tx, orgID string, grants []Grant) error {
+	types := make([]string, len(grants))
+	from := make([]time.Time, len(grants))
+	to := make([]time.Time, len(grants))
+	for i, g := range grants {
+		types[i], from[i], to[i] = g.Type, g.ValidFrom, g.ValidTo
 	}
-	return nil
-}
-
-// upsertGrant writes one grant; i is its index in current, or -1 when new.
-func upsertGrant(ctx context.Context, tx pgx.Tx, orgID string, current []Accreditation, i int, g Grant) (string, error) {
-	if i < 0 {
-		var id string
-		err := tx.QueryRow(ctx,
-			`INSERT INTO accreditations (organisation_id, cert_type, valid_from, valid_to)
-			 VALUES ($1::uuid, $2, $3, $4) RETURNING id::text`, orgID, g.Type, g.ValidFrom, g.ValidTo).Scan(&id)
-		return id, err
+	rows, err := tx.Query(ctx,
+		`MERGE INTO accreditations t
+		 USING unnest($2::text[], $3::timestamptz[], $4::timestamptz[]) AS s (cert_type, valid_from, valid_to)
+		 ON t.organisation_id = $1::uuid AND t.cert_type = s.cert_type AND NOT t.is_deleted
+		 WHEN MATCHED AND (t.valid_from, t.valid_to) IS DISTINCT FROM (s.valid_from, s.valid_to) THEN
+		   UPDATE SET valid_from = s.valid_from, valid_to = s.valid_to, tx_hash = NULL, anchored_at = NULL
+		 WHEN NOT MATCHED THEN
+		   INSERT (organisation_id, cert_type, valid_from, valid_to) VALUES ($1::uuid, s.cert_type, s.valid_from, s.valid_to)
+		 WHEN NOT MATCHED BY SOURCE AND t.organisation_id = $1::uuid AND NOT t.is_deleted THEN
+		   UPDATE SET is_deleted = true
+		 RETURNING t.id::text, t.cert_type, t.is_deleted, t.valid_from, t.valid_to`, orgID, types, from, to)
+	if err != nil {
+		return err
 	}
-	id := current[i].ID
-	_, err := tx.Exec(ctx,
-		`UPDATE accreditations SET valid_from = $2, valid_to = $3, tx_hash = NULL, anchored_at = NULL
-		 WHERE id = $1::uuid`, id, g.ValidFrom, g.ValidTo)
-	return id, err
-}
-
-// withdrawMissing deletes every current type absent from grants.
-func withdrawMissing(ctx context.Context, tx pgx.Tx, orgID string, current []Accreditation, grants []Grant) error {
-	for _, a := range current {
-		if slices.ContainsFunc(grants, func(g Grant) bool { return g.Type == a.Type }) {
-			continue
+	type change struct {
+		ID, Type  string
+		Withdrawn bool
+		From, To  time.Time
+	}
+	changes, err := pgx.CollectRows(rows, pgx.RowToStructByPos[change])
+	if err != nil {
+		return err
+	}
+	for _, c := range changes {
+		var f, t int64
+		if !c.Withdrawn {
+			f, t = c.From.Unix(), c.To.Unix()
 		}
-		if _, err := tx.Exec(ctx, `UPDATE accreditations SET is_deleted = true WHERE id = $1::uuid`, a.ID); err != nil {
-			return err
-		}
-		if err := queueAccreditation(ctx, tx, orgID, a.ID, a.Type, 0, 0); err != nil {
+		if err := queueAccreditation(ctx, tx, orgID, c.ID, c.Type, f, t); err != nil {
 			return err
 		}
 	}

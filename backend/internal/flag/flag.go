@@ -14,6 +14,7 @@ import (
 
 	"github.com/kayigmb/chaintrack/backend/internal/auth"
 	"github.com/kayigmb/chaintrack/backend/internal/chain"
+	"github.com/kayigmb/chaintrack/backend/internal/dbx"
 	"github.com/kayigmb/chaintrack/backend/internal/httpx"
 	"github.com/kayigmb/chaintrack/backend/internal/listq"
 	"github.com/kayigmb/chaintrack/backend/internal/notify"
@@ -84,15 +85,12 @@ func scan(row pgx.CollectableRow) (Flag, error) {
 	return f, err
 }
 
-func one(rows pgx.Rows, err error) (Flag, error) {
-	if err != nil {
-		return Flag{}, err
-	}
-	f, err := pgx.CollectExactlyOneRow(rows, scan)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Flag{}, ErrNotFound
-	}
-	return f, err
+func one(rows pgx.Rows, err error) (Flag, error) { return oneWas()(rows, err) }
+
+// oneWas collects exactly one flag from an UPDATE ... RETURNING old.x, columns
+// (Postgres 18), scanning the leading old values into old.
+func oneWas(old ...any) func(pgx.Rows, error) (Flag, error) {
+	return dbx.One(ErrNotFound, scan, old...)
 }
 
 // RaiseInput is a concern about one passport.
@@ -275,26 +273,18 @@ func (s Store) Resolve(ctx context.Context, id, userID string, in ResolveInput) 
 	}
 	defer tx.Rollback(ctx)
 
-	var status, passportID, dataHash string
-	err = tx.QueryRow(ctx,
-		`SELECT status, passport_id::text, data_hash FROM flags WHERE id = $1::uuid AND NOT is_deleted FOR UPDATE`, id,
-	).Scan(&status, &passportID, &dataHash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Flag{}, ErrNotFound
-	}
+	// One statement (RETURNING old, Postgres 18); a flag that was not open rolls back.
+	var was string
+	f, err := oneWas(&was)(tx.Query(ctx,
+		`UPDATE flags AS f SET status = $2, resolution_note = NULLIF($3, ''), resolved_by = $4::uuid, resolved_at = now()
+		 WHERE f.id = $1::uuid AND NOT f.is_deleted RETURNING old.status, `+columns, id, in.Outcome, in.Note, userID))
 	if err != nil {
 		return Flag{}, err
 	}
-	if status != StatusOpen {
+	if was != StatusOpen {
 		return Flag{}, ErrResolved
 	}
-
-	f, err := one(tx.Query(ctx,
-		`UPDATE flags AS f SET status = $2, resolution_note = NULLIF($3, ''), resolved_by = $4::uuid, resolved_at = now()
-		 WHERE f.id = $1::uuid RETURNING `+columns, id, in.Outcome, in.Note, userID))
-	if err != nil {
-		return Flag{}, err
-	}
+	passportID, dataHash := f.PassportID, f.DataHash
 	if in.Outcome == StatusConfirmed {
 		if f.Revoked, err = passport.RevokeTree(ctx, tx, passportID, id, dataHash); err != nil {
 			return Flag{}, err

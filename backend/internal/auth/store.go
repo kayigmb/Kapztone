@@ -161,26 +161,16 @@ func (s PgStore) RecentPasswordHashes(ctx context.Context, userID string, n int)
 }
 
 func (s PgStore) SetPassword(ctx context.Context, userID, hash string) (int, error) {
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-	// The password being replaced goes into the history; the current one is
-	// always compared too (see RecentPasswordHashes).
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO password_history (user_id, password_hash)
-		 SELECT id, password_hash FROM users WHERE id = $1::uuid AND NOT is_deleted`, userID); err != nil {
-		return 0, err
-	}
+	// One statement, no transaction: the password being replaced (RETURNING old,
+	// Postgres 18) goes into the history; the current one is always compared
+	// too (see RecentPasswordHashes).
 	var ver int
-	err = tx.QueryRow(ctx,
-		`UPDATE users SET password_hash = $2, token_version = token_version + 1
-		 WHERE id = $1::uuid AND NOT is_deleted RETURNING token_version`, userID, hash).Scan(&ver)
-	if err != nil {
-		return 0, notFound(err)
-	}
-	return ver, tx.Commit(ctx)
+	err := s.Pool.QueryRow(ctx,
+		`WITH u AS (UPDATE users SET password_hash = $2, token_version = token_version + 1
+		            WHERE id = $1::uuid AND NOT is_deleted RETURNING id, old.password_hash, token_version),
+		      h AS (INSERT INTO password_history (user_id, password_hash) SELECT id, password_hash FROM u)
+		 SELECT token_version FROM u`, userID, hash).Scan(&ver)
+	return ver, notFound(err)
 }
 
 func (s PgStore) BumpTokenVersion(ctx context.Context, userID string) (int, error) {
